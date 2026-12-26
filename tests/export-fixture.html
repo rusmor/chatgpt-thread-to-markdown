@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Export fixture</title>
+<div data-mcp-app-scroll-host="true" data-transcript-hidden="true">
+  <div data-message-author-role="user">Other thread</div>
+</div>
+<div data-mcp-app-scroll-host="true" style="height:200px;overflow-y:auto">
+  <div data-transcript-key="user-item-0"><div data-history-message-id="u1">
+    <h4 data-conversation-role="user">You said:You</h4>
+    <div><p>First question</p><div data-thread-navigation-content="attachment"><button aria-label="User attachment"><img alt="User attachment"></button></div><span data-markdown-copy="exclude">10:00 AM</span></div>
+  </div></div>
+  <div data-transcript-key="message-internal"><div data-history-message-id="internal"><p>Hidden activity</p></div></div>
+  <div data-transcript-key="assistant-item" data-turn-response="answer"><div data-history-message-id="a1">
+    <div><h4 data-conversation-role="assistant">ChatGPT said:ChatGPT</h4>
+      <div data-markdown-text-style="assistant-message"><h2>Answer</h2><p>Use <span data-markdown-copy="inline-code">x()</span>.</p><pre><code class="language-js">const x = 1;</code></pre></div>
+      <span data-markdown-copy="exclude">10:01 AM</span>
+    </div>
+  </div></div>
+  <div style="height:500px"></div>
+  <div data-turn-key="live-turn"><div data-transcript-key="user-message-0"><h4 data-conversation-role="user">You said:You</h4><p>Second question</p></div></div>
+</div>
+<pre id="result">pending</pre>
+<script>
+  let exported;
+  URL.createObjectURL = blob => { exported = blob; return "blob:fixture"; };
+  URL.revokeObjectURL = () => {};
+  HTMLAnchorElement.prototype.click = () => {
+    exported.text().then(text => {
+      const checks = {
+        users: (text.match(/^## User$/gm) || []).length === 2,
+        assistant: (text.match(/^## Assistant$/gm) || []).length === 1,
+        order: text.indexOf("First question") < text.indexOf("Answer") && text.indexOf("Answer") < text.indexOf("Second question"),
+        attachment: text.includes("[User attachment]"),
+        code: text.includes("`x()`") && text.includes("```js"),
+        clean: !/You said:|ChatGPT said:|10:0[01] AM|Hidden activity|Other thread/.test(text)
+      };
+      document.querySelector("#result").textContent = JSON.stringify(checks);
+    });
+  };
+</script>
+<script src="../exporter.js"></script>

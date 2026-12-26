@@ -16,6 +16,7 @@
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   function makePanel() {
+    document.getElementById("chatgpt-md-export-status")?.remove();
     const host = document.createElement("div");
     host.id = "chatgpt-md-export-status";
     host.style.cssText = [
@@ -99,6 +100,8 @@
   const panel = makePanel();
 
   function findScroller(element) {
+    const conversationScroller = element.closest('[data-mcp-app-scroll-host="true"]');
+    if (conversationScroller) return conversationScroller;
     let current = element;
     while (current && current !== document.body) {
       const style = getComputedStyle(current);
@@ -225,6 +228,10 @@
     }
 
     if (element.matches("[data-md-export-ignore]")) return "";
+
+    if (element.getAttribute("data-markdown-copy") === "inline-code") {
+      return escapeInlineCode(textContent(element));
+    }
 
     if (element.classList.contains("katex") || element.classList.contains("katex-display")) {
       const annotation = element.querySelector('annotation[encoding="application/x-tex"]');
@@ -364,11 +371,20 @@
   }
 
   function contentRoot(roleNode) {
-    if (roleNode.getAttribute("data-message-author-role") === "assistant") {
-      return roleNode.querySelector(".markdown") || roleNode;
+    const answer = roleNode.querySelector('[data-markdown-text-style="assistant-message"]');
+    if (answer && messageRole(roleNode) === "assistant") return answer;
+    if (roleNode.hasAttribute("data-history-message-id")) {
+      return roleNode.querySelector('[data-markdown-text-style="assistant-message"]') || roleNode;
+    }
+    if (messageRole(roleNode) === "assistant") {
+      return (
+        roleNode.querySelector(".markdown, [data-message-content], [data-testid*='message-content']") ||
+        roleNode
+      );
     }
     return (
       roleNode.querySelector("[class*='whitespace-pre-wrap']") ||
+      roleNode.querySelector("[data-message-content], [data-testid*='message-content']") ||
       roleNode.querySelector(".markdown") ||
       roleNode
     );
@@ -376,20 +392,32 @@
 
   function stripInterfaceNoise(root) {
     const clone = root.cloneNode(true);
+    clone.querySelectorAll('[data-thread-navigation-content="attachment"]').forEach((node) => {
+      const count = node.querySelectorAll('button[aria-label="User attachment"], img[alt="User attachment"]:not(button img)').length || 1;
+      const placeholder = document.createElement("p");
+      placeholder.textContent = count === 1 ? "[User attachment]" : `[User attachments: ${count}]`;
+      node.replaceWith(placeholder);
+    });
     clone.querySelectorAll([
       "button", "script", "style", "svg", "canvas", "form", "input", "textarea",
-      "[contenteditable='true']", "[data-testid*='copy']", "[data-testid*='feedback']"
+      "[contenteditable='true']", "[data-testid*='copy']", "[data-testid*='feedback']",
+      "[data-conversation-role]", "[data-markdown-copy='exclude']", ".turn-action-controls"
     ].join(",")).forEach((node) => node.remove());
     return clone;
   }
 
   function serializeMessage(roleNode, fallbackIndex) {
-    const role = roleNode.getAttribute("data-message-author-role") || "unknown";
+    const role = messageRole(roleNode);
     const container =
       roleNode.closest("[data-message-id]") ||
       roleNode.closest("[data-turn-id]") ||
       roleNode;
     const stableId =
+      roleNode.getAttribute("data-history-message-id") ||
+      roleNode.getAttribute("data-content-search-unit-key") ||
+      (roleNode.closest("[data-turn-key]") && roleNode.hasAttribute("data-transcript-key")
+        ? roleNode.closest("[data-turn-key]").getAttribute("data-turn-key") + ":" + roleNode.getAttribute("data-transcript-key")
+        : "") ||
       container.getAttribute?.("data-message-id") ||
       container.getAttribute?.("data-turn-id") ||
       roleNode.getAttribute("data-message-id") ||
@@ -407,13 +435,109 @@
     };
   }
 
-  function visibleMessages() {
-    const nodes = Array.from(document.querySelectorAll("[data-message-author-role]"));
+  function messageRole(node) {
+    const role = node.getAttribute("data-message-author-role");
+    if (role) return role;
+
+    // The local/virtualized ChatGPT layout identifies messages through
+    // transcript keys instead of data-message-author-role.
+    const transcript = node.closest("[data-transcript-key]");
+    const transcriptKey = transcript?.getAttribute("data-transcript-key") || "";
+    if (/^user-(?:item|message)(?:-|$)/.test(transcriptKey)) return "user";
+    if (transcriptKey === "assistant-item" ||
+        transcript?.getAttribute("data-turn-response") === "answer") return "assistant";
+    const conversationRole = node.querySelector("[data-conversation-role]")
+      ?.getAttribute("data-conversation-role");
+    if (["user", "assistant", "system", "tool"].includes(conversationRole)) return conversationRole;
+
+    const markers = [node, ...node.querySelectorAll(
+      "[data-message-author-role], [data-testid], [aria-label], [role]"
+    )];
+    for (const marker of markers) {
+      const explicitRole = marker.getAttribute("data-message-author-role");
+      if (explicitRole) return explicitRole;
+
+      const labels = [
+        marker.getAttribute("data-testid"),
+        marker.getAttribute("aria-label"),
+        marker.getAttribute("role")
+      ].filter(Boolean).join(" ").toLowerCase();
+      if (/\b(user|you)\b|user-message/.test(labels)) return "user";
+      if (/\b(assistant|chatgpt)\b|assistant-message/.test(labels)) return "assistant";
+      if (/\b(system|tool)\b/.test(labels)) return labels.match(/\b(system|tool)\b/)[1];
+    }
+    return "unknown";
+  }
+
+  const transcriptHost = '[data-mcp-app-scroll-host="true"]';
+
+  function activeTranscript() {
+    const hosts = [...document.querySelectorAll(transcriptHost)].filter((node) =>
+      node.getAttribute("data-transcript-hidden") !== "true" &&
+      !node.closest('[hidden], [inert], [aria-hidden="true"]') &&
+      node.getClientRects().length && getComputedStyle(node).visibility === "visible"
+    );
+    if (hosts.length > 1) return null;
+    return hosts[0] || (!document.querySelector(transcriptHost) && document.querySelector("main"));
+  }
+
+  function messageNodes(root) {
+    if (!root) return [];
+    const roleNodes = Array.from(root.querySelectorAll("[data-message-author-role]"));
+    if (roleNodes.length) return roleNodes;
+
+    // Each visible user or final assistant item contains a history message.
+    // Activity/disclosure entries may also have history IDs, so restrict the
+    // selection to transcript items that actually represent conversation turns.
+    const historyNodes = Array.from(root.querySelectorAll("[data-history-message-id]"))
+      .filter((node) => {
+        const key = node.closest("[data-transcript-key]")?.getAttribute("data-transcript-key") || "";
+        return /^user-item(?:-|$)/.test(key) || key === "assistant-item" ||
+          node.closest('[data-turn-response="answer"]') !== null;
+      });
+    const historyItems = new Set(historyNodes.map(node => node.closest("[data-transcript-key]")));
+    const liveNodes = [...root.querySelectorAll(
+      '[data-turn-key] [data-transcript-key^="user-message-"], [data-turn-key] [data-turn-response="answer"]'
+    )].filter(node => !historyItems.has(node) && node.querySelector("[data-conversation-role]"));
+    if (historyNodes.length || liveNodes.length) {
+      return [...historyNodes, ...liveNodes].filter(node =>
+        !node.closest('[data-open="false"], [hidden], [inert]')
+      ).sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+    }
+
+    // ChatGPT has moved message metadata between the message node and its
+    // surrounding turn several times. Try the stable ids first, then common
+    // semantic message wrappers used by newer layouts.
+    const wrappers = Array.from(root.querySelectorAll([
+      "[data-testid^='conversation-turn-']",
+      "[data-message-id]",
+      "[data-turn-id]",
+      "[role='article']"
+    ].join(",")));
+    const selector = [
+      "[data-testid^='conversation-turn-']",
+      "[data-message-id]",
+      "[data-turn-id]",
+      "[role='article']"
+    ].join(",");
+    return wrappers.filter((node) => !node.parentElement?.closest(selector));
+  }
+
+  function visibleMessages(root) {
+    const nodes = messageNodes(root);
     const seenNodes = new Set();
     const messages = [];
     nodes.forEach((node, index) => {
-      const owningRole = node.parentElement?.closest("[data-message-author-role]");
-      if (owningRole || seenNodes.has(node)) return;
+      const ownerSelector = node.hasAttribute("data-history-message-id") ? "[data-history-message-id]" :
+        node.hasAttribute("data-message-author-role") ? "[data-message-author-role]" : [
+        "[data-testid^='conversation-turn-']",
+        "[data-message-id]",
+        "[data-turn-id]",
+        "main article",
+        "[role='article']"
+      ].join(",");
+      if (node.parentElement?.closest(ownerSelector) || seenNodes.has(node)) return;
+
       seenNodes.add(node);
       const message = serializeMessage(node, index);
       if (message) messages.push(message);
@@ -509,12 +633,37 @@
   }
 
   async function run() {
-    const firstMessage = document.querySelector("[data-message-author-role]");
+    const source = location.origin + location.pathname + location.search;
+    let root;
+    let firstMessage;
+    const assertSource = () => {
+      if (source !== location.origin + location.pathname + location.search) {
+        throw new Error("Conversation changed during export. Start again in the desired conversation.");
+      }
+    };
+    for (let attempt = 0; attempt < 20 && !state.cancelled; attempt++) {
+      assertSource();
+      root = activeTranscript();
+      firstMessage = messageNodes(root)[0];
+      if (firstMessage) break;
+      await sleep(250);
+    }
+    if (state.cancelled) {
+      panel.finish("Export cancelled.", true);
+      return;
+    }
     if (!firstMessage) {
       throw new Error("No messages found. Open a ChatGPT conversation and try again.");
     }
 
     const scroller = findScroller(firstMessage);
+    const collect = () => {
+      assertSource();
+      if (activeTranscript() !== root) {
+        throw new Error("Conversation view changed during export. Start again.");
+      }
+      return visibleMessages(root);
+    };
     const originalHeight = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
     const originalRatio = scroller.scrollTop / originalHeight;
     const originalDistanceFromBottom = originalHeight - scroller.scrollTop;
@@ -533,7 +682,7 @@
       panel.update("Moving to the end of the thread…");
       setScrollTop(scroller, scroller.scrollHeight);
       await sleep(850);
-      messages = mergeUpward(messages, visibleMessages());
+      messages = mergeUpward(messages, collect());
 
       let quietAtTop = 0;
       let iterations = 0;
@@ -548,16 +697,16 @@
         iterations++;
         const beforeCount = messages.length;
         const beforeTop = scroller.scrollTop;
-        const step = Math.max(450, Math.round(scroller.clientHeight * 0.72));
+        const step = Math.max(1, Math.round(scroller.clientHeight * 0.72));
         setScrollTop(scroller, Math.max(0, beforeTop - step));
         await sleep(300);
 
-        messages = mergeUpward(messages, visibleMessages());
+        messages = mergeUpward(messages, collect());
         panel.update(`Messages collected: ${messages.length}\nKeep this conversation open until the export finishes.`);
 
         if (scroller.scrollTop <= 2) {
           await sleep(900);
-          messages = mergeUpward(messages, visibleMessages());
+          messages = mergeUpward(messages, collect());
           const noGrowth = messages.length === beforeCount;
           const stillAtTop = scroller.scrollTop <= 2;
           quietAtTop = noGrowth && stillAtTop ? quietAtTop + 1 : 0;
@@ -570,7 +719,7 @@
         throw new Error("The scrolling safety limit was reached. The thread may be incomplete.");
       }
 
-      messages = mergeUpward(messages, visibleMessages());
+      messages = mergeUpward(messages, collect());
       if (!messages.length) throw new Error("Unable to read the message content.");
 
       const documentData = makeDocument(messages);
